@@ -5517,6 +5517,7 @@ async function loadInitialData(){
       try { await dbSetCompressed(DATA_KEY_COMP, DATA); } catch(_){}
     }
   }
+  try{ aplicarPrazoDezembro(DATA); }catch(_e){ console.warn('aplicarPrazoDezembro', _e); } // v49.33
   // Coleta e Avaliação (só após importar uma planilha com essas abas)
   try { const c = await dbGet(COLETA_KEY); if(c && Array.isArray(c)) DATA_COLETA = c; } catch(_){}
   try { const a = await dbGet(AVAL_KEY); if(a && Array.isArray(a)) DATA_AVALIACAO = a; } catch(_){}
@@ -6189,12 +6190,12 @@ function render(){
   };
   for(const r of rows){
     // v49.29: romaneio com data ANTERIOR a hoje e entrega ainda não realizada (hoje não conta)
-    if(r.c !== 'ENTREGUE'){ const _ri = romIso(r.l); if(_ri && _ri < previstosIso[0]){ romPend++; romRows.push({k:r.k, ci:r.ci, et:r.et, idx:4, rom:r.l}); } }
+    if(r.c !== 'ENTREGUE'){ const _ri = romIso(r.l); if(_ri && _ri < previstosIso[0]){ romPend++; romRows.push({k:r.k, ci:r.ci, et:etEntregas(r), idx:4, rom:r.l}); } }
     // Preventivo (apenas EM ABERTO com Previsão de Entrega) + Aging (apenas EM ABERTO)
     if(r.c === 'EM ABERTO'){
       /* Previsão de Entrega: 'Hoje' conta só as que ainda NÃO têm romaneio (coluna Romaneio ≠ SIM);
          Amanhã, Depois de amanhã e +3 dias seguem a regra original (todas as EM ABERTO com previsão no dia). */
-      if(r.et){ const idx = previstosIso.indexOf(r.et); if(idx !== -1 && (idx !== 0 || !romSim(r))){ prevCount[idx]++; prevRows.push({k:r.k, ci:r.ci, et:r.et, idx:idx, rom:(romIso(r.l)?r.l:'')}); } }
+      const _etE = etEntregas(r); if(_etE){ const idx = previstosIso.indexOf(_etE); if(idx !== -1 && (idx !== 0 || !romSim(r))){ prevCount[idx]++; prevRows.push({k:r.k, ci:r.ci, et:_etE, idx:idx, rom:(romIso(r.l)?r.l:'')}); } }
       const dias = Number(r.d) || 0;
       if(dias >= 1 && dias <= 3) agingBuckets[0]++;
       else if(dias >= 4 && dias <= 7) agingBuckets[1]++;
@@ -7758,11 +7759,13 @@ async function importJSON(file){
     if(Array.isArray(obj)){
       // Aceita formato simples: array bruto de entregas
       DATA = obj;
+      try{ aplicarPrazoDezembro(DATA); }catch(_e){}
       await dbSetCompressed(DATA_KEY_COMP, DATA); // v49.13: comprimido
       importados += DATA.length;
     } else if(obj && typeof obj === 'object'){
       if(Array.isArray(obj.DATA)){
         DATA = obj.DATA;
+        try{ aplicarPrazoDezembro(DATA); }catch(_e){}
         await dbSetCompressed(DATA_KEY_COMP, DATA); // v49.13: comprimido
         importados += DATA.length;
       }
@@ -8501,6 +8504,7 @@ document.getElementById('fileInput').addEventListener('change', async (e)=>{
       }
     }
     DATA = out;
+    try{ aplicarPrazoDezembro(DATA); }catch(_e){ console.warn('aplicarPrazoDezembro', _e); } // v49.33
     // v49.8: diagnóstico de URP — mostra no console, por grupo de cliente da
     // tela Prazos, quantos registros vieram com a coluna "Unidade Responsavel
     // Pagador" preenchida e os valores distintos encontrados (ajuda a
@@ -8624,6 +8628,67 @@ function etShort(iso){
   const p = iso.split('-');
   if(p.length!==3) return '';
   return `${p[2]}/${p[1]}`;
+}
+
+/* ===== v49.33: AJUSTE DA PREVISÃO DE ENTREGA — DEZEMBRO =====
+   Somente para entregas do mês de DEZEMBRO (coluna Mês) soma dias corridos à Previsão de Entrega,
+   conforme o cliente e se a UF tem a palavra FILIAL no texto (ex.: "PR-FILIAL"):
+     PANASONIC, ANGELONI, CARREFOUR, FAST SHOP, MIDEA, WHIRLPOOL (inclui WHP-PEÇAS), LG : +3 dias (UF com FILIAL) | +4 dias (UF sem FILIAL)
+     ELETROLUX, BRITANIA                                                              : +2 dias (UF com FILIAL) | +3 dias (UF sem FILIAL)
+   Efeitos:
+     - card Previsão de Entrega (tela Entregas): usa a data prevista ajustada (etEntregas);
+     - Nível de Serviço: aplicarPrazoDezembro() recalcula Situação Prazo (r.e), Dias Atraso (r.d) e a Justificativa (r.fm)
+       a partir dos valores ORIGINAIS da planilha (guardados em r._o), de forma idempotente (pode rodar várias vezes).
+     Antecipadas (r.i) NÃO mudam: só contam as entregues antes da previsão original. */
+function _pdSemAcento(s){ return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase(); }
+function prazoExtraDez(r){
+  if(!r) return 0;
+  const mes = String(r.fd || mesFromDem(r.dem) || '').toLowerCase().slice(0,3);
+  if(mes !== 'dez') return 0;
+  const cli = _pdSemAcento(r.a);
+  let comFil, semFil;
+  if(/PANASONIC|ANGELONI|CARREFOUR|FAST\s*SHOP|MIDEA|WHIRLPOOL|(^|[^A-Z0-9])WHP([^A-Z0-9]|$)|(^|[^A-Z0-9])LG([^A-Z0-9]|$)/.test(cli)){ comFil = 3; semFil = 4; }
+  else if(/ELETROLUX|ELECTROLUX|BRITANIA/.test(cli)){ comFil = 2; semFil = 3; }
+  else return 0;
+  return /FILIAL/.test(_pdSemAcento(r.m)) ? comFil : semFil;
+}
+function etEntregas(r){
+  const et = r && r.et;
+  if(!et) return et;
+  const add = prazoExtraDez(r);
+  if(!add) return et;
+  const m = String(et).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if(!m) return et;
+  return new Date(Date.UTC(+m[1], +m[2]-1, +m[3] + add)).toISOString().slice(0,10);
+}
+function aplicarPrazoDezembro(rows){
+  if(!Array.isArray(rows)) return 0;
+  let alt = 0;
+  for(const r of rows){
+    if(!r) continue;
+    if(r._o){                                    // volta ao original da planilha
+      r.e = r._o.e; r.d = r._o.d;
+      if('fm' in r._o) r.fm = r._o.fm;
+      if('i' in r._o) r.i = r._o.i;              // (versões anteriores guardavam também a antecipação)
+      delete r._o;
+    }
+    const add = prazoExtraDez(r);
+    if(!add) continue;
+    const e0 = String(r.e||'').toUpperCase(), d0 = Number(r.d) || 0;
+    if(e0 !== 'ATRASADO' || !(d0 > 0)) continue; // só atrasadas mudam; no prazo continua no prazo
+    const nd = d0 - add;                         // novo atraso = atraso original − dias somados à previsão
+    r._o = { e:r.e, d:r.d, fm:r.fm };
+    if(nd > 0){ r.d = nd; }
+    else {
+      // Passou a estar dentro do prazo (NÃO vira antecipada: antecipada = só as entregues antes da previsão ORIGINAL, coluna i).
+      r.e = 'NO PRAZO'; r.d = 0;
+      // O Nível de Serviço soma (No prazo + Justificadas) / (No prazo + Atrasadas), supondo justificada ⊂ atrasada.
+      // Uma entrega que deixou de ser atrasada não pode contar como no prazo E como justificada (passava de 100%).
+      if(String(r.fm||'').toUpperCase() === 'JUSTIFICADO') r.fm = 'NAO';
+    }
+    alt++;
+  }
+  return alt;
 }
 
 /* Retorna data ISO YYYY-MM-DD a partir de um Date local */
@@ -15077,7 +15142,7 @@ const VERSAO_DADOS = '2026-09-09';
 // Last-Modified do servidor NÃO serve para isso: em hospedagem
 // estática ele traz a data do deploy do site, não a do arquivo.
 // Formatos aceitos: 'AAAA-MM-DD HH:MM', 'AAAA-MM-DDTHH:MM' ou 'AAAA-MM-DD'.
-const DATA_ARQUIVO_DADOS = '2026-12-16 11:12';
+const DATA_ARQUIVO_DADOS = '2026-12-15 10:45';
 
 async function autoCarregarDados() {
   const fileInput = document.getElementById('fileInput');
